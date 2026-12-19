@@ -46,7 +46,12 @@ async function initAppData() {
     }
   }
 
-  if (!STATE.data || !STATE.data.services || !STATE.data.portfolio) {
+  if (
+    !STATE.data ||
+    !Array.isArray(STATE.data.services) || STATE.data.services.length === 0 ||
+    !Array.isArray(STATE.data.portfolio) || STATE.data.portfolio.length === 0 ||
+    !Array.isArray(STATE.data.subcategories) || STATE.data.subcategories.length === 0
+  ) {
     STATE.data = getFallbackData();
     saveStateToStorage();
   }
@@ -134,6 +139,61 @@ function renderServices() {
 // =============================================================================
 // 5. RENDERING DEL PORTFOLIO "I NOSTRI LAVORI" CON SOTTOCATEGORIE E PAGINAZIONE
 // =============================================================================
+const SLIDER_STATES = new WeakMap();
+let sliderResizeObserver = null;
+let subnavResizeObserver = null;
+let cookieBannerResizeObserver = null;
+let headerResizeObserver = null;
+
+function ensureSliderResizeObserver() {
+  if (sliderResizeObserver || typeof ResizeObserver === 'undefined') return sliderResizeObserver;
+  sliderResizeObserver = new ResizeObserver((entries) => {
+    entries.forEach(entry => {
+      const api = SLIDER_STATES.get(entry.target);
+      if (api) api.sync();
+    });
+  });
+  return sliderResizeObserver;
+}
+
+function syncAllSliders() {
+  document.querySelectorAll('.slider-stage').forEach(stage => {
+    const api = SLIDER_STATES.get(stage);
+    if (api) api.sync();
+  });
+}
+
+function updateSubnavFade() {
+  const subnav = document.getElementById('portfolio-subnav');
+  const fadeRight = document.querySelector('.subnav-fade-right');
+  const hint = document.querySelector('.subnav-scroll-hint');
+  if (!subnav || !fadeRight) return;
+
+  const canScroll = subnav.scrollWidth - subnav.clientWidth > 2;
+  const atEnd = subnav.scrollLeft + subnav.clientWidth >= subnav.scrollWidth - 2;
+
+  fadeRight.classList.toggle('is-hidden', !canScroll || atEnd);
+  if (hint) {
+    hint.classList.toggle('hidden', !canScroll);
+  }
+}
+
+function setupPortfolioSubnavSync() {
+  const subnav = document.getElementById('portfolio-subnav');
+  if (!subnav) return;
+
+  if (!subnav.dataset.syncBound) {
+    subnav.dataset.syncBound = 'true';
+    subnav.addEventListener('scroll', updateSubnavFade, { passive: true });
+    if (typeof ResizeObserver !== 'undefined') {
+      if (subnavResizeObserver) subnavResizeObserver.disconnect();
+      subnavResizeObserver = new ResizeObserver(() => updateSubnavFade());
+      subnavResizeObserver.observe(subnav);
+    }
+  }
+  requestAnimationFrame(updateSubnavFade);
+}
+
 function renderPortfolioSubnav() {
   const navContainer = document.getElementById('portfolio-subnav');
   if (!navContainer || !STATE.data || !STATE.data.portfolio) return;
@@ -176,6 +236,8 @@ function renderPortfolioSubnav() {
 
     navContainer.appendChild(btn);
   });
+
+  setupPortfolioSubnavSync();
 }
 
 function renderPortfolio(filterCategory = 'tutti') {
@@ -185,6 +247,9 @@ function renderPortfolio(filterCategory = 'tutti') {
   if (!container || !STATE.data || !STATE.data.portfolio) return;
 
   STATE.activeFilter = filterCategory;
+  if (sliderResizeObserver) {
+    container.querySelectorAll('.slider-stage').forEach(stage => sliderResizeObserver.unobserve(stage));
+  }
   container.innerHTML = '';
 
   const allFiltered = STATE.data.portfolio.filter(item => {
@@ -194,7 +259,7 @@ function renderPortfolio(filterCategory = 'tutti') {
 
   if (allFiltered.length === 0) {
     container.innerHTML = `
-      <div style="grid-column: span 2; text-align: center; padding: 50px 20px; color: var(--text-dark);">
+      <div style="grid-column: 1 / -1; text-align: center; padding: 50px 20px; color: var(--text-dark);">
         <p style="font-size: 1.2rem; font-family: var(--font-tech); text-transform: uppercase;">Nessun lavoro presente in questa categoria.</p>
       </div>
     `;
@@ -289,58 +354,69 @@ function renderPortfolio(filterCategory = 'tutti') {
 }
 
 /**
- * Gestione interattiva mouse e touch per il confronto Prima/Dopo
+ * Gestione interattiva Pointer Events (mouse, touch, stylus) per il confronto Prima/Dopo
+ * con ResizeObserver per mantenere clip-path e maniglia sincronizzati su qualsiasi resize/rotazione.
  */
 function setupSliderInteraction(stage) {
   if (!stage) return;
 
   const imgAfter = stage.querySelector('.img-after');
   const handle = stage.querySelector('.laser-handle');
-  let isInteracting = false;
+  if (!imgAfter || !handle) return;
 
-  function updateSliderPosition(clientX) {
-    const rect = stage.getBoundingClientRect();
-    const x = clientX - rect.left;
-    const clampedPct = Math.max(0, Math.min(100, (x / rect.width) * 100));
+  let currentPct = 50;
+  let activePointerId = null;
 
-    // Inset: top right bottom left -> clip the left side of afterImg
-    imgAfter.style.clipPath = `inset(0 0 0 ${clampedPct}%)`;
-    handle.style.left = `${clampedPct}%`;
+  function applyPct(pct) {
+    currentPct = Math.max(0, Math.min(100, Number.isFinite(pct) ? pct : 50));
+    imgAfter.style.clipPath = `inset(0 0 0 ${currentPct}%)`;
+    handle.style.left = `${currentPct}%`;
   }
 
-  // Pointer & Mouse Drag
-  stage.addEventListener('mousedown', (e) => {
-    isInteracting = true;
-    updateSliderPosition(e.clientX);
+  function updateSliderFromClientX(clientX) {
+    const rect = stage.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return;
+    const x = clientX - rect.left;
+    applyPct((x / rect.width) * 100);
+  }
+
+  function endDrag(e) {
+    if (activePointerId === null) return;
+    if (e && typeof e.pointerId === 'number' && e.pointerId !== activePointerId) return;
+    try {
+      if (stage.hasPointerCapture && stage.hasPointerCapture(activePointerId)) {
+        stage.releasePointerCapture(activePointerId);
+      }
+    } catch (_) {}
+    activePointerId = null;
+  }
+
+  stage.addEventListener('pointerdown', (e) => {
+    if (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse') return;
+    activePointerId = e.pointerId;
+    try {
+      if (stage.setPointerCapture) stage.setPointerCapture(activePointerId);
+    } catch (_) {}
+    updateSliderFromClientX(e.clientX);
   });
 
-  window.addEventListener('mousemove', (e) => {
-    if (!isInteracting) return;
-    updateSliderPosition(e.clientX);
+  stage.addEventListener('pointermove', (e) => {
+    if (activePointerId === null || e.pointerId !== activePointerId) return;
+    updateSliderFromClientX(e.clientX);
   });
 
-  window.addEventListener('mouseup', () => {
-    isInteracting = false;
+  stage.addEventListener('pointerup', endDrag);
+  stage.addEventListener('pointercancel', endDrag);
+  stage.addEventListener('lostpointercapture', endDrag);
+
+  SLIDER_STATES.set(stage, {
+    sync: () => applyPct(currentPct)
   });
 
-  // Touch Drag
-  stage.addEventListener('touchstart', (e) => {
-    isInteracting = true;
-    if (e.touches && e.touches[0]) {
-      updateSliderPosition(e.touches[0].clientX);
-    }
-  }, { passive: true });
+  const ro = ensureSliderResizeObserver();
+  if (ro) ro.observe(stage);
 
-  window.addEventListener('touchmove', (e) => {
-    if (!isInteracting) return;
-    if (e.touches && e.touches[0]) {
-      updateSliderPosition(e.touches[0].clientX);
-    }
-  }, { passive: true });
-
-  window.addEventListener('touchend', () => {
-    isInteracting = false;
-  });
+  applyPct(currentPct);
 }
 
 // =========================================================
@@ -920,13 +996,24 @@ function setupScrollToTop() {
   const btnTop = document.getElementById('btn-back-to-top');
   if (!btnTop) return;
 
-  window.addEventListener('scroll', () => {
+  let ticking = false;
+  function updateVisibility() {
+    ticking = false;
     if (window.scrollY > 300) {
       btnTop.classList.remove('hidden');
     } else {
       btnTop.classList.add('hidden');
     }
-  });
+  }
+
+  window.addEventListener('scroll', () => {
+    if (!ticking) {
+      ticking = true;
+      requestAnimationFrame(updateVisibility);
+    }
+  }, { passive: true });
+
+  updateVisibility();
 
   btnTop.addEventListener('click', () => {
     window.scrollTo({
@@ -939,6 +1026,18 @@ function setupScrollToTop() {
 // =========================================================
 // 12C. PRIVACY, COOKIE POLICY & COOKIE BANNER HUD
 // =========================================================
+function updateCookieBannerOffset() {
+  const banner = document.getElementById('cookie-banner');
+  const isOpen = banner && !banner.classList.contains('hidden') && banner.style.display !== 'none';
+  document.body.classList.toggle('cookie-banner-open', Boolean(isOpen));
+  if (isOpen) {
+    const h = Math.ceil(banner.getBoundingClientRect().height);
+    document.documentElement.style.setProperty('--cookie-banner-h', `${h}px`);
+  } else {
+    document.documentElement.style.setProperty('--cookie-banner-h', '0px');
+  }
+}
+
 function acceptCookieConsent() {
   try {
     localStorage.setItem('colorbike_cookie_consent', 'accepted');
@@ -950,6 +1049,8 @@ function acceptCookieConsent() {
     banner.classList.add('hidden');
     banner.style.display = 'none';
   }
+  if (cookieBannerResizeObserver) cookieBannerResizeObserver.disconnect();
+  updateCookieBannerOffset();
 }
 window.acceptCookieConsent = acceptCookieConsent;
 
@@ -1035,14 +1136,24 @@ function setupLegalAndPrivacy() {
 
   // Cookie Consent logic
   if (banner) {
-    const consent = localStorage.getItem('colorbike_cookie_consent');
+    let consent = null;
+    try {
+      consent = localStorage.getItem('colorbike_cookie_consent');
+    } catch (_) {}
+
     if (!consent) {
       banner.classList.remove('hidden');
       banner.style.display = 'block';
+      if (typeof ResizeObserver !== 'undefined') {
+        if (cookieBannerResizeObserver) cookieBannerResizeObserver.disconnect();
+        cookieBannerResizeObserver = new ResizeObserver(() => updateCookieBannerOffset());
+        cookieBannerResizeObserver.observe(banner);
+      }
     } else {
       banner.classList.add('hidden');
       banner.style.display = 'none';
     }
+    requestAnimationFrame(updateCookieBannerOffset);
 
     if (btnAcceptCookie) {
       btnAcceptCookie.addEventListener('click', acceptCookieConsent);
@@ -1055,27 +1166,87 @@ function setupNavigation() {
   const mobileToggle = document.getElementById('btn-mobile-toggle');
   const drawer = document.getElementById('mobile-drawer');
 
-  // Scroll glassmorphism
-  window.addEventListener('scroll', () => {
-    if (window.scrollY > 40) {
-      header.classList.add('scrolled');
-    } else {
-      header.classList.remove('scrolled');
+  function syncHeaderHeightVar() {
+    if (!header) return;
+    const h = Math.round(header.getBoundingClientRect().height);
+    if (h > 0) {
+      document.documentElement.style.setProperty('--drawer-top', `${h}px`);
     }
-  });
+  }
+
+  function setDrawerOpen(open) {
+    if (!drawer || !mobileToggle) return;
+    drawer.classList.toggle('active', open);
+    mobileToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    mobileToggle.setAttribute('aria-label', open ? 'Chiudi Menu' : 'Apri Menu');
+  }
+
+  // Scroll glassmorphism (throttled via rAF)
+  if (header) {
+    let ticking = false;
+    function updateHeaderOnScroll() {
+      ticking = false;
+      header.classList.toggle('scrolled', window.scrollY > 40);
+      syncHeaderHeightVar();
+    }
+
+    window.addEventListener('scroll', () => {
+      if (!ticking) {
+        ticking = true;
+        requestAnimationFrame(updateHeaderOnScroll);
+      }
+    }, { passive: true });
+
+    if (typeof ResizeObserver !== 'undefined') {
+      if (headerResizeObserver) headerResizeObserver.disconnect();
+      headerResizeObserver = new ResizeObserver(() => syncHeaderHeightVar());
+      headerResizeObserver.observe(header);
+    }
+
+    updateHeaderOnScroll();
+  }
 
   // Mobile drawer
   if (mobileToggle && drawer) {
     mobileToggle.addEventListener('click', () => {
-      drawer.classList.toggle('active');
+      setDrawerOpen(!drawer.classList.contains('active'));
     });
 
     drawer.querySelectorAll('a, button').forEach(item => {
       item.addEventListener('click', () => {
-        drawer.classList.remove('active');
+        setDrawerOpen(false);
       });
     });
+
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && drawer.classList.contains('active')) {
+        setDrawerOpen(false);
+      }
+    });
+
+    // Chiude automaticamente il drawer se il viewport torna in modalità desktop wide
+    const wideMq = window.matchMedia('(min-width: 1141px)');
+    const handleWideChange = (ev) => {
+      if (ev.matches) setDrawerOpen(false);
+    };
+    if (wideMq.addEventListener) {
+      wideMq.addEventListener('change', handleWideChange);
+    } else if (wideMq.addListener) {
+      wideMq.addListener(handleWideChange);
+    }
   }
+
+  // Sincronizza slider prima/dopo, subnav fade e cookie banner su orientamento/resize
+  const handleViewportChange = () => {
+    requestAnimationFrame(() => {
+      syncHeaderHeightVar();
+      syncAllSliders();
+      updateSubnavFade();
+      updateCookieBannerOffset();
+    });
+  };
+  window.addEventListener('orientationchange', handleViewportChange, { passive: true });
+  window.addEventListener('resize', handleViewportChange, { passive: true });
 
   // Dynamic Year in Footer
   const yearEl = document.getElementById('year-label');
@@ -1117,23 +1288,364 @@ function escapeHtml(str) {
 // =========================================================
 function getFallbackData() {
   return {
-    meta: {
-      brand: "ColorBike",
-      subBrand: "CARROZZERIA di GATTO VITTORIO",
-      piva: "09180971211",
-      address: "Via Petraro 381, 80050 Santa Maria La Carità (NA)",
-      whatsapp: "+39 338 454 4717"
+    "meta": {
+      "brand": "ColorBike",
+      "subBrand": "CARROZZERIA di GATTO VITTORIO",
+      "piva": "09180971211",
+      "whatsapp": "+39 338 454 4717",
+      "phone": "+39 338 454 4717",
+      "address": "Via Petraro 381, 80050 Santa Maria La Carità (NA)",
+      "socials": {
+        "instagram": "https://www.instagram.com/color.bike/",
+        "tiktok": "https://www.tiktok.com/@colorbike",
+        "facebook": "https://www.facebook.com/p/Colorbike-100055205113946/?locale=it_IT"
+      },
+      "hours": {
+        "weekdays": "Lun - Ven: 08:30 - 13:00 | 14:30 - 19:00",
+        "saturday": "Sabato: 08:30 - 13:00",
+        "sunday": "Domenica: Chiuso"
+      },
+      "version": "2.4.0"
     },
-    services: [
-      { id: 1, status: "active", icon: "spray", title: "Verniciatura Moto e Scooter", description: "Ciclo termico a forno a 65°C, tinte originali OEM per ogni moto o scooter.", tags: ["Tinte OEM", "Moto & Scooter"] },
-      { id: 2, status: "active", icon: "flag", title: "Grafiche Personalizzate", description: "Design e livree racing o stradali su misura sigillate sotto trasparente.", tags: ["Livree", "Loghi"] },
-      { id: 3, status: "active", icon: "brush", title: "Aerografo & Cubicatura", description: "Lavorazioni artistiche a mano libera, sfumature 3D ed idrostampa cubicatura (carbon look).", tags: ["Aerografia", "Cubicatura", "Caschi & Carene"] },
-      { id: 4, status: "active", icon: "tuning", title: "Personalizzazione Totale Moto", description: "Restyling estetico completo a 360° per moto stradali e maxiscooter.", tags: ["Restyling 360°", "Cambi Colore"] },
-      { id: 5, status: "active", icon: "helmet", title: "Verniciatura Caschi", description: "Personalizzazione grafica e verniciatura caschi integrali, jet e modulari.", tags: ["Caschi", "Livree Pilota"] },
-      { id: 6, status: "active", icon: "shield", title: "Riparazione in caso di Incidenti", description: "Ripristino carene da scivolata, saldatura plastiche ABS e stuccatura serbatoi.", tags: ["Saldatura ABS", "Ripristino Danni"] }
+    "services": [
+      {
+        "id": 1,
+        "status": "active",
+        "icon": "spray",
+        "title": "Verniciatura Moto e Scooter",
+        "subtitle": "Ciclo termico a forno a 65°C",
+        "description": "Verniciatura professionale a forno per qualsiasi moto stradale, maxiscooter e scooter. Ripristino tinte originali OEM a campione o a codice, finitura lucida a specchio o opaco profondo con trasparente antigraffio e massima protezione UV.",
+        "tags": [
+          "Tinte Originali OEM",
+          "Moto & Scooter",
+          "Trasparente Antigraffio"
+        ]
+      },
+      {
+        "id": 2,
+        "status": "active",
+        "icon": "flag",
+        "title": "Grafiche Personalizzate",
+        "subtitle": "Livree su misura e decalcomanie protette",
+        "description": "Progettazione, intaglio e applicazione di livree su misura, loghi, tabelle porta numero, grafiche sportive e stradali. Sigillatura sotto trasparente per eliminare ogni scalino e garantire brillantezza e durata.",
+        "tags": [
+          "Livree su Misura",
+          "Loghi Sotto Trasparente",
+          "Wrapping & Decal"
+        ]
+      },
+      {
+        "id": 3,
+        "status": "active",
+        "icon": "brush",
+        "title": "Aerografo & Cubicatura",
+        "subtitle": "Lavorazioni artistiche a mano libera & idrostampa texture",
+        "description": "Decorazioni artistiche ad aerografo di precisione assoluta eseguite artigianalmente a mano ed esclusiva cubicatura (water transfer printing): sfumature tridimensionali, effetti speciali, fiamme, stemmi o applicazione di texture fibra di carbonio (twill, forged), camouflage e finiture tecniche su serbatoi, carene, carter, specchietti e caschi, protette con trasparente 2K ad altissima resistenza.",
+        "tags": [
+          "Aerografia a Mano",
+          "Cubicatura & Carbon Look",
+          "Effetti 3D & Dettagli"
+        ]
+      },
+      {
+        "id": 4,
+        "status": "active",
+        "icon": "tuning",
+        "title": "Personalizzazione Totale Moto",
+        "subtitle": "Restyling estetico completo a 360°",
+        "description": "Progetto completo di customizzazione estetica: restyling totale di moto stradali e maxiscooter. Combinazione esclusiva di verniciatura integrale con tinte speciali (metallizzate, perlate o opache), dettagli a contrasto e cerchi coordinati.",
+        "tags": [
+          "Restyling 360°",
+          "Cambi Colore Integrali",
+          "Custom Stradali Uniche"
+        ]
+      },
+      {
+        "id": 5,
+        "status": "active",
+        "icon": "helmet",
+        "title": "Verniciatura Caschi",
+        "subtitle": "Personalizzazione caschi moto & scooter",
+        "description": "Verniciatura professionale e personalizzazione grafica per caschi integrali, modulari e jet. Ripristino colore, livree replica racing, aerografie, loghi, nomi e numeri pilota con vernici di alta gamma e trasparente ceramico ad altissima resistenza.",
+        "tags": [
+          "Caschi Integrali & Jet",
+          "Livree Pilota Replica",
+          "Trasparente Ultra-Resistente"
+        ]
+      },
+      {
+        "id": 6,
+        "status": "active",
+        "icon": "shield",
+        "title": "Riparazione in caso di Incidenti",
+        "subtitle": "Ripristino carene, saldatura plastiche & serbatoi",
+        "description": "Gestione e ripristino completo del danno da incidente, caduta o scivolata: saldatura plastica molecolare per carene OEM in ABS, ricostruzione staffe e ganci rotti, raddrizzatura e stuccatura serbatoi, recupero o sostituzione pezzi danneggiati.",
+        "tags": [
+          "Saldatura Plastica ABS",
+          "Ricostruzione Staffe",
+          "Danni da Incidente"
+        ]
+      }
     ],
-    portfolio: [],
-    adminPin: "0000"
+    "portfolio": [
+      {
+        "id": 1001,
+        "title": "Ducati 999 Testastretta — Verniciatura Integrale Rosso Corsa",
+        "model": "Ducati 999 Testastretta",
+        "category": "moto-stradali",
+        "date": "2026-11-12",
+        "notes": "Verniciatura integrale a forno in Rosso Corsa Ducati originale a specchio. Dettagli telaio a traliccio e forcellone rifiniti, trasparente ceramico UHS ad altissima brillantezza.",
+        "beforeImg": "",
+        "afterImg": "img/portfolio/ducati_999_full.jpg"
+      },
+      {
+        "id": 1002,
+        "title": "Ducati Panigale V4 R — Livrea Special Blue & Silver Racing",
+        "model": "Ducati Panigale V4 R",
+        "category": "moto-stradali",
+        "date": "2026-10-28",
+        "notes": "Progetto esclusivo con livrea racing bicolore Blu Metallizzato Profondo e Argento Spazzolato su carene aerodinamiche e ali deportanti, con loghi Ducati Performance sotto trasparente.",
+        "beforeImg": "",
+        "afterImg": "img/portfolio/ducati_panigale_v4r.jpg"
+      },
+      {
+        "id": 1003,
+        "title": "Yamaha YZF-R1 — Special Edition Giallo Fluo & Akrapovic Carbon",
+        "model": "Yamaha YZF-R1",
+        "category": "moto-stradali",
+        "date": "2026-11-09",
+        "notes": "Progetto completo di verniciatura carene, cupolino e serbatoio in Giallo Fluo brillante multistrato ad alta visibilità con dettagli nero lucido, angel eyes e finitura protettiva antigraffio.",
+        "beforeImg": "",
+        "afterImg": "img/portfolio/yamaha_r1_full.jpg"
+      },
+      {
+        "id": 1004,
+        "title": "Harley-Davidson Touring — Cambio Colore da Bianco a Nero",
+        "model": "Harley-Davidson Street Glide / Bagger",
+        "category": "custom-harley",
+        "date": "2026-10-15",
+        "notes": "Trasformazione radicale con cambio colore integrale: carrozzeria originale Bianco Perlato riverniciata completamente a forno in Nero Profondo Lucido con finitura a specchio su cupolino batwing, serbatoio e borse rigide laterali.",
+        "beforeImg": "img/portfolio/harley_white.jpg",
+        "afterImg": "img/portfolio/harley_black.jpg"
+      },
+      {
+        "id": 1005,
+        "title": "Ducati Monster — Cubicatura Idrostampa su Serbatoio",
+        "model": "Ducati Monster",
+        "category": "aerografo-cubicatura",
+        "date": "2026-11-06",
+        "notes": "Verniciatura serbatoio in Rosso Corsa con fascia centrale in cubicatura water transfer printing (texture tecnica ingranaggi / carbon look) protetta con trasparente 2K antigraffio.",
+        "beforeImg": "",
+        "afterImg": "img/portfolio/ducati_monster_cubicatura.jpg"
+      },
+      {
+        "id": 1006,
+        "title": "Honda Africa Twin — Verde Smeraldo Perlato & Aerografia",
+        "model": "Honda CRF1100L Africa Twin",
+        "category": "aerografo-cubicatura",
+        "date": "2026-10-18",
+        "notes": "Personalizzazione estetica con vernice metallizzata cangiante Verde Smeraldo Perlato, sfumature scure ad aerografo e loghi grafici 1100 a contrasto sotto trasparente lucido.",
+        "beforeImg": "",
+        "afterImg": "img/portfolio/africa_twin_aerografo.jpg"
+      },
+      {
+        "id": 1007,
+        "title": "Piaggio Runner — Restyling Grigio Nardo & Nero Lucido",
+        "model": "Piaggio / Gilera Runner",
+        "category": "scooter",
+        "date": "2026-11-02",
+        "notes": "Personalizzazione bicolore con verniciatura scudo e manubrio in Grigio Nardo lucido e carene inferiori in Nero Profondo. Finitura coordinata e trasparente ultra-resistente.",
+        "beforeImg": "",
+        "afterImg": "img/portfolio/piaggio_runner_nardo.jpg"
+      },
+      {
+        "id": 1008,
+        "title": "Honda SH — Verniciatura Personalizzata Giallo Corsa & Nero",
+        "model": "Honda SH 150 / 300",
+        "category": "scooter",
+        "date": "2026-10-22",
+        "notes": "Verniciatura integrale scocca in Giallo Corsa brillante con sottoscocca e particolari in Nero Lucido a contrasto, decalcomanie SH coordinate e trasparente ad elevata brillantezza.",
+        "beforeImg": "",
+        "afterImg": "img/portfolio/honda_sh_yellow.jpg"
+      },
+      {
+        "id": 1009,
+        "title": "Harley-Davidson — Verniciatura Parafango & Filettatura Artigianale",
+        "model": "Harley-Davidson Custom",
+        "category": "custom-harley",
+        "date": "2026-10-14",
+        "notes": "Verniciatura in Blu Elettrico Metallizzato con doppio filetto bianco artigianale eseguito a mano e sigillatura a forno per la massima lucentezza e profondità.",
+        "beforeImg": "",
+        "afterImg": "img/portfolio/harley_blue_pinstripe.jpg"
+      },
+      {
+        "id": 1010,
+        "title": "Yamaha MT-01 — Personalizzazione Deep Grey & Black",
+        "model": "Yamaha MT-01",
+        "category": "moto-stradali",
+        "date": "2026-10-05",
+        "notes": "Restyling totale di maxi-naked: combinazione cromatica esclusiva con finitura satinata e lucida, cover serbatoio e codone coordinati.",
+        "beforeImg": "",
+        "afterImg": "img/portfolio/yamaha_mt01_custom.jpg"
+      },
+      {
+        "id": 1011,
+        "title": "Buell XB — Verniciatura Carene & Telaio",
+        "model": "Buell XB12 / XB9",
+        "category": "moto-stradali",
+        "date": "2026-09-20",
+        "notes": "Verniciatura completa airbox cover, cupolino e puntale motore con tinte resistenti agli sbalzi termici e massima aderenza su plastiche tecniche.",
+        "beforeImg": "",
+        "afterImg": "img/portfolio/buell_xb_custom.jpg"
+      },
+      {
+        "id": 1012,
+        "title": "Triumph — Serbatoio Bicolore Bordeaux Metallizzato & Argento",
+        "model": "Triumph Classic / Speed",
+        "category": "serbatoi",
+        "date": "2026-09-12",
+        "notes": "Verniciatura bicolore artigianale a forno con calotta superiore in Bordeaux Metallizzato profondo e fascia inferiore in Argento, sigillata con trasparente 2K lucido a specchio.",
+        "beforeImg": "",
+        "afterImg": "img/portfolio/triumph_speed_custom.jpg"
+      },
+      {
+        "id": 1013,
+        "title": "Kawasaki Ninja — Verniciatura Carene & Puntale",
+        "model": "Kawasaki Ninja",
+        "category": "moto-stradali",
+        "date": "2026-10-30",
+        "notes": "Riverniciatura ad alta resistenza con ripristino staffe e finitura a specchio protetta contro detriti stradali e raggi UV.",
+        "beforeImg": "",
+        "afterImg": "img/portfolio/kawasaki_custom.jpg"
+      },
+      {
+        "id": 1014,
+        "title": "Honda CB Four d'Epoca — Serbatoio Oro Candy & Filetti Bianchi",
+        "model": "Honda CB 500 / 750 Four Classic",
+        "category": "serbatoi",
+        "date": "2026-10-08",
+        "notes": "Restauro conservativo e riverniciatura serbatoio storico in Oro Metallizzato Candy originale Honda con guance nero lucido e doppio filetto bianco di separazione.",
+        "beforeImg": "",
+        "afterImg": "img/portfolio/honda_four_gold.jpg"
+      },
+      {
+        "id": 1015,
+        "title": "Ducati — Serbatoio Bicolore Rosso Corsa & Alluminio Spazzolato",
+        "model": "Ducati Monster / Streetfighter",
+        "category": "serbatoi",
+        "date": "2026-11-01",
+        "notes": "Lavorazione bicolore artigianale: accostamento tra Rosso Corsa originale e inserto centrale in alluminio spazzolato con logo Ducati nero sigillato sotto trasparente 2K a specchio.",
+        "beforeImg": "",
+        "afterImg": "img/portfolio/tank_ducati_bicolore.jpg"
+      },
+      {
+        "id": 1016,
+        "title": "Triumph Classic — Bicolore Nero Lucido, Avorio & Filettatura Oro",
+        "model": "Triumph Bonneville / Scrambler",
+        "category": "serbatoi",
+        "date": "2026-10-25",
+        "notes": "Eleganza britannica senza tempo: livrea bicolore sagomata a cuore Nero Lucido e Bianco Avorio con filettatura oro artigianale perimetrale eseguita a mano.",
+        "beforeImg": "",
+        "afterImg": "img/portfolio/tank_triumph_classic.jpg"
+      },
+      {
+        "id": 1017,
+        "title": "Triumph Thruxton — Sfumatura Black Cherry & Bordeaux Perlato",
+        "model": "Triumph Thruxton / Speed Twin",
+        "category": "serbatoi",
+        "date": "2026-10-11",
+        "notes": "Verniciatura sfumata dark: transizione da nero profondo a bordeaux scuro metallizzato con particelle perlate che si accendono alla luce del sole.",
+        "beforeImg": "",
+        "afterImg": "img/portfolio/tank_triumph_cherry.jpg"
+      },
+      {
+        "id": 1018,
+        "title": "Honda Classic — Rosso Rubino Perlato Candy & Ali Storiche",
+        "model": "Honda CB Classic",
+        "category": "serbatoi",
+        "date": "2026-09-28",
+        "notes": "Verniciatura tristrato Candy Red con fondo metallico argento brillante e trasparente colorato per la massima profondità cromatica, completata con ali storiche Honda.",
+        "beforeImg": "",
+        "afterImg": "img/portfolio/tank_honda_candy_red.jpg"
+      },
+      {
+        "id": 1019,
+        "title": "Honda Africa Twin — Livrea HRC Rally Dakar con Profilo Montagna",
+        "model": "Honda Africa Twin 750 / 1000",
+        "category": "serbatoi",
+        "date": "2026-09-18",
+        "notes": "Grafica racing replica Dakar: scomposizione geometrica a tre colori HRC (Blu Elettrico, Bianco Ghiaccio e Rosso Corsa) con profilo alpino ad alta precisione.",
+        "beforeImg": "",
+        "afterImg": "img/portfolio/tank_africa_twin_rally.jpg"
+      },
+      {
+        "id": 1020,
+        "title": "BMW K100 — Ripristino Grafica Storica Bicolore",
+        "model": "BMW K100 / R Series",
+        "category": "serbatoi",
+        "date": "2026-09-15",
+        "notes": "Riparazione ammaccature, trattamento anticorrosivo interno ed esterno, verniciatura fedele al codice storico BMW con ripristino delle filettature bicolore sotto trasparente.",
+        "beforeImg": "",
+        "afterImg": "img/portfolio/bmw_k100_tank.jpg"
+      },
+      {
+        "id": 1021,
+        "title": "BMW K100 Cafe Racer — Finitura Bicolore Special & Loghi",
+        "model": "BMW K100 Cafe Racer Special",
+        "category": "serbatoi",
+        "date": "2026-09-08",
+        "notes": "Customizzazione per progetto cafe racer: linea bicolore dinamica che segue le spigolature caratteristiche del serbatoio a sogliola BMW, trasparente antigraffio.",
+        "beforeImg": "",
+        "afterImg": "img/portfolio/tank_bmw_k100_caferacer.jpg"
+      },
+      {
+        "id": 1022,
+        "title": "Kawasaki Vintage — Serbatoio Bicolore Special con Filetti",
+        "model": "Kawasaki Z / Classic",
+        "category": "serbatoi",
+        "date": "2026-09-02",
+        "notes": "Stuccatura serbatoio, raddrizzatura botte da caduta e verniciatura bicolore con trasparente UHS ad alto spessore e lucidatura a mano.",
+        "beforeImg": "",
+        "afterImg": "img/portfolio/kawasaki_tank_special.jpg"
+      },
+      {
+        "id": 1023,
+        "title": "Yamaha YZF-R1 — Serbatoio Giallo Fluo & Dettagli Nero",
+        "model": "Yamaha YZF-R1",
+        "category": "serbatoi",
+        "date": "2026-11-09",
+        "notes": "Verniciatura ad alta visibilità in Giallo Fluo brillante multistrato con logo diapason Yamaha aerografato in nero lucido sotto trasparente antigraffio.",
+        "beforeImg": "",
+        "afterImg": "img/portfolio/yamaha_r1_fluo.jpg"
+      }
+    ],
+    "adminPin": "0000",
+    "subcategories": [
+      {
+        "id": "tutti",
+        "label": "Tutti i Lavori"
+      },
+      {
+        "id": "moto-stradali",
+        "label": "Moto Stradali"
+      },
+      {
+        "id": "scooter",
+        "label": "Scooter & Maxiscooter"
+      },
+      {
+        "id": "custom-harley",
+        "label": "Custom & Harley"
+      },
+      {
+        "id": "aerografo-cubicatura",
+        "label": "Aerografo & Cubicatura"
+      },
+      {
+        "id": "serbatoi",
+        "label": "Serbatoi"
+      }
+    ]
   };
 }
 
